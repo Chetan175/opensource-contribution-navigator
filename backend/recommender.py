@@ -17,9 +17,17 @@ def calculate_skill_match(user_skills, required_skills):
     return (matched / len(req_clean)) * 100.0
 
 # Calculate readiness score deterministically
-def calculate_readiness(skill_match: float, difficulty: str):
-    # Base multipliers
-    difficulty_scores = {"easy": 95.0, "medium": 75.0, "hard": 50.0}
+def calculate_readiness(skill_match: float, difficulty: str, user_experience: str = "beginner"):
+    exp = user_experience.lower()
+    
+    # Easy is always 100 for everyone. Medium and Hard scale with experience.
+    if exp == "expert":
+        difficulty_scores = {"easy": 100.0, "medium": 95.0, "hard": 85.0}
+    elif exp == "intermediate":
+        difficulty_scores = {"easy": 100.0, "medium": 85.0, "hard": 65.0}
+    else: # beginner or unstated
+        difficulty_scores = {"easy": 100.0, "medium": 60.0, "hard": 40.0}
+        
     diff_score = difficulty_scores.get(difficulty.lower(), 70.0)
     
     # Weighted average: 60% skills, 40% difficulty context
