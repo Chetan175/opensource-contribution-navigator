@@ -1,3 +1,4 @@
+import asyncio
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from bson.objectid import ObjectId
@@ -17,7 +18,7 @@ app.add_middleware(
 
 # Profile endpoint
 @app.post("/api/profile")
-def create_profile(profile: models.ProfileCreate, db=Depends(database.get_db)):
+async def create_profile(profile: models.ProfileCreate, db=Depends(database.get_db)):
     skills = []
     for lang in profile.languages:
         skills.append({"skill": lang, "category": "language"})
@@ -31,47 +32,54 @@ def create_profile(profile: models.ProfileCreate, db=Depends(database.get_db)):
         "skills": skills
     }
     
-    result = db.users.insert_one(user_doc)
+    result = await db.users.insert_one(user_doc)
     return {"message": "Profile created", "user_id": str(result.inserted_id)}
 
 # Repository analyze endpoint
 @app.post("/api/repositories/analyze")
-def analyze_repo(req: models.RepoAnalyzeRequest, db=Depends(database.get_db)):
+async def analyze_repo(req: models.RepoAnalyzeRequest, db=Depends(database.get_db)):
     # 1. Fetch Repo
-    repo, gh_repo = github_api.fetch_repo_metadata(db, req.repository_url)
+    repo, gh_repo = await github_api.fetch_repo_metadata(db, req.repository_url)
     repo_id_str = str(repo["_id"])
     
     # 2. Fetch Issues
-    issue_count = github_api.fetch_open_issues(db, repo, gh_repo, limit=5)
+    issue_count = await github_api.fetch_open_issues(db, repo, gh_repo, limit=50)
     
     # 3. Analyze Issues with LLM
-    issues = list(db.issues.find({"repository_id": repo_id_str}))
+    issues = await db.issues.find({"repository_id": repo_id_str}).to_list(length=None)
+    sem = asyncio.Semaphore(5)
     
-    for issue in issues:
+    async def process_issue(issue):
         # Check if already analyzed
-        existing_analysis = db.analyses.find_one({"issue_id": str(issue["_id"])})
+        existing_analysis = await db.analyses.find_one({"issue_id": str(issue["_id"])})
         if not existing_analysis:
-            analysis_out = rag.analyze_issue_with_llm(issue["title"], issue.get("body", "") or "")
-            
-            analysis_doc = {
-                "issue_id": str(issue["_id"]),
-                "issue_type": analysis_out.issue_type,
-                "difficulty": analysis_out.difficulty,
-                "analysis_data": analysis_out.model_dump()
-            }
-            db.analyses.insert_one(analysis_doc)
+            async with sem:
+                try:
+                    analysis_out = await rag.analyze_issue_with_llm(issue["title"], issue.get("body", "") or "")
+                    analysis_doc = {
+                        "issue_id": str(issue["_id"]),
+                        "issue_type": analysis_out.issue_type,
+                        "difficulty": analysis_out.difficulty,
+                        "analysis_data": analysis_out.model_dump()
+                    }
+                    await db.analyses.insert_one(analysis_doc)
+                except Exception as e:
+                    print(f"Skipping issue {issue['_id']} due to error: {e}")
+                    
+    tasks = [process_issue(issue) for issue in issues]
+    await asyncio.gather(*tasks)
             
     return {"message": "Repository analyzed", "repo_id": repo_id_str, "issues_analyzed": issue_count}
 
 # Recommendations endpoint
 @app.post("/api/recommendations")
-def get_recommendations(req: models.RecommendationRequest, db=Depends(database.get_db)):
+async def get_recommendations(req: models.RecommendationRequest, db=Depends(database.get_db)):
     try:
         user_id = ObjectId(req.profile_id)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid user ID format")
         
-    user = db.users.find_one({"_id": user_id})
+    user = await db.users.find_one({"_id": user_id})
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
         
@@ -82,11 +90,11 @@ def get_recommendations(req: models.RecommendationRequest, db=Depends(database.g
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid repository format, should be 'owner/name'")
         
-    repo = db.repositories.find_one({"owner": owner, "name": name})
+    repo = await db.repositories.find_one({"owner": owner, "name": name})
     if not repo:
         raise HTTPException(status_code=404, detail="Repo not found")
         
-    issues = list(db.issues.find({"repository_id": str(repo["_id"])}))
+    issues = await db.issues.find({"repository_id": str(repo["_id"])}).to_list(length=None)
     
     # Prepare dummy skill objects for compatibility with existing recommender logic
     class DummySkill:
@@ -94,16 +102,17 @@ def get_recommendations(req: models.RecommendationRequest, db=Depends(database.g
             self.skill = skill
             
     user_skills_dummy = [DummySkill(s["skill"]) for s in user.get("skills", [])]
+    user_exp = user.get("experience", "beginner")
     
     results = []
     for issue in issues:
-        analysis = db.analyses.find_one({"issue_id": str(issue["_id"])})
+        analysis = await db.analyses.find_one({"issue_id": str(issue["_id"])})
         if not analysis:
             continue
             
         req_skills = analysis.get("analysis_data", {}).get("required_skills", [])
         skill_match = recommender.calculate_skill_match(user_skills_dummy, req_skills)
-        readiness = recommender.calculate_readiness(skill_match, analysis.get("difficulty", "medium"))
+        readiness = recommender.calculate_readiness(skill_match, analysis.get("difficulty", "medium"), user_exp)
         explanation = recommender.generate_explanation(skill_match, analysis.get("difficulty", "medium"), req_skills, user_skills_dummy)
         
         results.append({
@@ -123,21 +132,21 @@ def get_recommendations(req: models.RecommendationRequest, db=Depends(database.g
 
 # Single issue endpoint
 @app.get("/api/issues/{issue_id}")
-def get_issue(issue_id: str, db=Depends(database.get_db)):
+async def get_issue(issue_id: str, db=Depends(database.get_db)):
     try:
         issue_obj_id = ObjectId(issue_id)
     except Exception:
         # It's possible we are querying by the string representation if it was saved that way, but let's try direct first
-        issue = db.issues.find_one({"_id": issue_id})
+        issue = await db.issues.find_one({"_id": issue_id})
         if not issue:
             raise HTTPException(status_code=400, detail="Invalid issue ID format")
             
-    issue = db.issues.find_one({"_id": ObjectId(issue_id)}) if ObjectId.is_valid(issue_id) else db.issues.find_one({"_id": issue_id})
+    issue = await db.issues.find_one({"_id": ObjectId(issue_id)}) if ObjectId.is_valid(issue_id) else await db.issues.find_one({"_id": issue_id})
     
     if not issue:
         raise HTTPException(status_code=404, detail="Issue not found")
         
-    analysis = db.analyses.find_one({"issue_id": str(issue["_id"])})
+    analysis = await db.analyses.find_one({"issue_id": str(issue["_id"])})
     
     # Make issue serializable (remove ObjectId)
     issue["_id"] = str(issue["_id"])

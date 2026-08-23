@@ -6,6 +6,7 @@ langchain-community
 chromadb
 PyGithub
 pymongo
+motor
 pydantic
 python-dotenv
 requests

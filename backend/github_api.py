@@ -1,4 +1,5 @@
 import os
+import asyncio
 from github import Github
 from datetime import datetime
 
@@ -8,10 +9,10 @@ def get_github_client():
     return Github(token) if token else Github()
 
 # Fetch repository metadata
-def fetch_repo_metadata(db, repo_url: str):
+async def fetch_repo_metadata(db, repo_url: str):
     client = get_github_client()
     repo_path = repo_url.replace("https://github.com/", "").replace("http://github.com/", "").strip("/")
-    gh_repo = client.get_repo(repo_path)
+    gh_repo = await asyncio.to_thread(client.get_repo, repo_path)
     
     # Save repo metadata to MongoDB
     repo_doc = {
@@ -22,23 +23,32 @@ def fetch_repo_metadata(db, repo_url: str):
     }
     
     # Upsert repo
-    db.repositories.update_one(
+    await db.repositories.update_one(
         {"owner": repo_doc["owner"], "name": repo_doc["name"]},
         {"$set": repo_doc},
         upsert=True
     )
     
-    repo = db.repositories.find_one({"owner": repo_doc["owner"], "name": repo_doc["name"]})
+    repo = await db.repositories.find_one({"owner": repo_doc["owner"], "name": repo_doc["name"]})
     return repo, gh_repo
 
 # Fetch open issues
-def fetch_open_issues(db, repo, gh_repo, limit=10):
-    issues = gh_repo.get_issues(state="open")
+async def fetch_open_issues(db, repo, gh_repo, limit=10):
+    def _fetch():
+        issues = gh_repo.get_issues(state="open")
+        out = []
+        for gh_issue in issues:
+            if gh_issue.pull_request:
+                continue
+            out.append(gh_issue)
+            if len(out) >= limit:
+                break
+        return out
+
+    issue_list = await asyncio.to_thread(_fetch)
+    
     count = 0
-    for gh_issue in issues:
-        if gh_issue.pull_request:
-            continue # Skip PRs
-            
+    for gh_issue in issue_list:
         issue_doc = {
             "repository_id": str(repo["_id"]),
             "github_issue_number": gh_issue.number,
@@ -50,13 +60,11 @@ def fetch_open_issues(db, repo, gh_repo, limit=10):
         }
         
         # Upsert issue
-        db.issues.update_one(
+        await db.issues.update_one(
             {"repository_id": str(repo["_id"]), "github_issue_number": gh_issue.number},
             {"$set": issue_doc},
             upsert=True
         )
         count += 1
-        if count >= limit:
-            break
             
     return count

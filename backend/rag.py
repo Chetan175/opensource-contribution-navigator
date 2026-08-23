@@ -30,12 +30,12 @@ class IssueAnalysisOutput(BaseModel):
     likely_files: List[str] = Field(description="Likely files or paths affected")
 
 # Analyze issue using LLM
-def analyze_issue_with_llm(issue_title: str, issue_body: str) -> IssueAnalysisOutput:
+async def analyze_issue_with_llm(issue_title: str, issue_body: str) -> IssueAnalysisOutput:
     llm = get_llm()
     structured_llm = llm.with_structured_output(IssueAnalysisOutput)
     prompt = f"Analyze this GitHub issue:\nTitle: {issue_title}\nBody: {issue_body}"
     try:
-        return structured_llm.invoke(prompt)
+        return await structured_llm.ainvoke(prompt)
     except Exception as e:
         print(f"LLM Error: {e}")
         # Fallback for local testing
