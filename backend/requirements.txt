@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+langchain
+langchain-google-genai
+langchain-community
+chromadb
+PyGithub
+pymongo
+pydantic
+python-dotenv
+requests
