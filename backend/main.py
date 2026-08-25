@@ -42,6 +42,9 @@ async def analyze_repo(req: models.RepoAnalyzeRequest, db=Depends(database.get_d
     repo, gh_repo = await github_api.fetch_repo_metadata(db, req.repository_url)
     repo_id_str = str(repo["_id"])
     
+    # Index the repository docs into ChromaDB for RAG context
+    await asyncio.to_thread(rag.index_repo_docs, gh_repo)
+    
     # 2. Fetch Issues
     issue_count = await github_api.fetch_open_issues(db, repo, gh_repo, limit=50)
     
@@ -55,7 +58,7 @@ async def analyze_repo(req: models.RepoAnalyzeRequest, db=Depends(database.get_d
         if not existing_analysis:
             async with sem:
                 try:
-                    analysis_out = await rag.analyze_issue_with_llm(issue["title"], issue.get("body", "") or "")
+                    analysis_out = await rag.analyze_issue_with_llm(issue["title"], issue.get("body", "") or "", gh_repo.full_name)
                     analysis_doc = {
                         "issue_id": str(issue["_id"]),
                         "issue_type": analysis_out.issue_type,
